@@ -230,3 +230,40 @@ def test_belief_weighted_determinizer():
     for p in range(4):
         assert (fs.hand_of(p) | fs.played_of(p)).bit_count() == 9
 
+
+def test_value_trump_selector():
+    from jass.agents.trump.value_trump import ValueTrumpSelector
+
+    model = _dummy_play_model()
+    selector = ValueTrumpSelector(model, samples=16, seed=1)
+    rule = RuleSchieber()
+    sim = GameSim(rule=rule)
+    sim.init_from_cards(DealingCardSeededStrategy(17).deal_cards(0), dealer=0)
+    # Forehand (can push)
+    t1 = selector.action_trump(sim.get_observation())
+    assert t1 == PUSH or 0 <= t1 <= MAX_TRUMP
+    # Rearhand (after push)
+    sim.action_trump(PUSH)
+    t2 = selector.action_trump(sim.get_observation())
+    assert 0 <= t2 <= MAX_TRUMP
+
+
+def test_endgame_tt_matches_no_tt():
+    from jass.agents.mcts.fast_sim import endgame_alphabeta
+
+    rule = RuleSchieber()
+    sim = GameSim(rule=rule)
+    sim.init_from_cards(DealingCardSeededStrategy(18).deal_cards(0), dealer=0)
+    sim.action_trump(1)
+    fs = FastState.from_game_state(sim.state)
+    rng = random.Random(5)
+    for _ in range(24):  # 3 tricks left
+        fs.play_card(rng.choice(mask_to_cards(fs.valid_cards_mask())))
+    v_tt = endgame_action_values(fs)
+    max_team = fs.player & 1
+    for c, val in v_tt.items():
+        nxt = fs.copy()
+        nxt.play_card(c)
+        assert val == endgame_alphabeta(nxt, max_team, 0, 157, tt=None)
+
+

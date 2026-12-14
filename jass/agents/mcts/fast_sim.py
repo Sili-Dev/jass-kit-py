@@ -614,22 +614,48 @@ def fast_heuristic_rollout(state: FastState, rng: random.Random, epsilon: float 
     return state.p0, state.p1
 
 
-def endgame_alphabeta(state: FastState, max_team: int, alpha: int = 0, beta: int = 157) -> int:
+def endgame_alphabeta(
+    state: FastState,
+    max_team: int,
+    alpha: int = 0,
+    beta: int = 157,
+    tt: Optional[dict] = None,
+) -> int:
     """
-    Exact alpha-beta minimax solver for a perfect-information FastState.
-    Returns the exact final points of `max_team` (0 or 1) under optimal play.
-    Fast enough to solve the last 3 tricks (<= 12 cards) in < 0.2 ms.
+    Exact alpha-beta minimax solver for a perfect-information FastState with trick-boundary
+    transposition table (keyed on remaining hands and leader, independent of past points) and
+    strength-based move ordering. Fast enough to solve the last 4 tricks (<= 16 cards) exactly.
     """
     if state.nr_tricks == 9:
         return state.p0 if max_team == 0 else state.p1
 
-    # Upper/lower bound pruning: remaining points <= 157 - p0 - p1
-    rem = 157 - state.p0 - state.p1
     cur = state.p0 if max_team == 0 else state.p1
+    rem = 157 - state.p0 - state.p1
     if cur >= beta:
         return cur
     if cur + rem <= alpha:
         return cur + rem
+
+    # Transposition table lookup at trick boundaries (nr_in_trick == 0):
+    # remaining optimal points for max_team depend ONLY on (h0, h1, h2, h3, player).
+    tt_key = None
+    if tt is not None and state.nr_in_trick == 0:
+        tt_key = (state.h0, state.h1, state.h2, state.h3, state.player)
+        entry = tt.get(tt_key)
+        if entry is not None:
+            lb, ub = entry
+            lb_tot = cur + lb
+            ub_tot = cur + ub
+            if lb_tot >= beta:
+                return lb_tot
+            if ub_tot <= alpha:
+                return ub_tot
+            if lb_tot == ub_tot:
+                return lb_tot
+            if lb_tot > alpha:
+                alpha = lb_tot
+            if ub_tot < beta:
+                beta = ub_tot
 
     mask = state.valid_cards_mask()
     maximizing = (state.player & 1) == max_team
@@ -638,50 +664,73 @@ def endgame_alphabeta(state: FastState, max_team: int, alpha: int = 0, beta: int
     if (mask & (mask - 1)) == 0:
         nxt = state.copy()
         nxt.play_card(mask.bit_length() - 1)
-        return endgame_alphabeta(nxt, max_team, alpha, beta)
+        return endgame_alphabeta(nxt, max_team, alpha, beta, tt)
+
+    # Extract and order legal cards: try strongest cards first for tighter alpha-beta cutoffs
+    cards = []
+    m = mask
+    while m:
+        lsb = m & -m
+        cards.append(lsb.bit_length() - 1)
+        m ^= lsb
+    if len(cards) > 1:
+        lead_suit = (state.t0 // 9) if state.nr_in_trick > 0 else (state.trump if state.trump < 4 else 0)
+        st = STRENGTH[state.trump][lead_suit]
+        cards.sort(key=st.__getitem__, reverse=True)
+
+    orig_alpha = alpha
+    orig_beta = beta
 
     if maximizing:
         best = -1
-        m = mask
-        while m:
-            lsb = m & -m
-            c = lsb.bit_length() - 1
-            m ^= lsb
+        for c in cards:
             nxt = state.copy()
             nxt.play_card(c)
-            val = endgame_alphabeta(nxt, max_team, alpha, beta)
+            val = endgame_alphabeta(nxt, max_team, alpha, beta, tt)
             if val > best:
                 best = val
                 if best > alpha:
                     alpha = best
                     if alpha >= beta:
                         break
-        return best
     else:
         best = 158
-        m = mask
-        while m:
-            lsb = m & -m
-            c = lsb.bit_length() - 1
-            m ^= lsb
+        for c in cards:
             nxt = state.copy()
             nxt.play_card(c)
-            val = endgame_alphabeta(nxt, max_team, alpha, beta)
+            val = endgame_alphabeta(nxt, max_team, alpha, beta, tt)
             if val < best:
                 best = val
                 if best < beta:
                     beta = best
                     if alpha >= beta:
                         break
-        return best
+
+    if tt_key is not None:
+        fut = best - cur
+        prev = tt.get(tt_key)
+        lb, ub = prev if prev is not None else (0, rem)
+        if best <= orig_alpha:
+            if fut < ub:
+                ub = fut
+        elif best >= orig_beta:
+            if fut > lb:
+                lb = fut
+        else:
+            lb = ub = fut
+        tt[tt_key] = (lb, ub)
+
+    return best
 
 
 def endgame_action_values(state: FastState) -> dict:
     """
-    Compute the exact minimax points for `state.player`'s team for every valid card in `state`.
+    Compute the exact minimax points for `state.player`'s team for every valid card in `state`,
+    sharing a transposition table across all root actions.
     """
     max_team = state.player & 1
     mask = state.valid_cards_mask()
+    tt: dict = {}
     values = {}
     m = mask
     while m:
@@ -690,5 +739,5 @@ def endgame_action_values(state: FastState) -> dict:
         m ^= lsb
         nxt = state.copy()
         nxt.play_card(c)
-        values[c] = endgame_alphabeta(nxt, max_team, 0, 157)
+        values[c] = endgame_alphabeta(nxt, max_team, 0, 157, tt)
     return values

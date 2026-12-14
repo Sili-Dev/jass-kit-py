@@ -41,29 +41,32 @@ def create_app():
     belief_model = load_belief_model()
     play_model = load_play_model()
 
-    # Best tournament agent: Neural-Augmented ISMCTS (Policy+Value v2 PUCT + belief-weighted determinization
-    # + heuristic rollout + exact Alpha-Beta endgame), falling back to ISMCTS if the play model is unavailable.
-    def make_best_agent(with_trump_model: bool = False):
-        tm = trump_model if with_trump_model else None
+    # Best tournament agent: Neural-Augmented ISMCTS (Policy+Value v2 PUCT, rollout_weight=0.15,
+    # belief-weighted determinization, 4-trick exact Alpha-Beta endgame, and TrumpNN), falling back
+    # to ISMCTS if the play model is unavailable.
+    def make_best_agent(use_trump_nn: bool = True):
+        tm = belief_model if (use_trump_nn and belief_model is not None) else trump_model
         if play_model is not None:
             return AgentNeuralISMCTS(
                 play_model=play_model,
                 belief_model=belief_model,
+                rollout_weight=0.15,
+                endgame_tricks=5,
                 time_budget=4.0,
                 trump_model=tm,
             )
-        return AgentISMCTS(belief_model=belief_model, time_budget=4.0, trump_model=tm)
+        return AgentISMCTS(belief_model=belief_model, endgame_tricks=5, time_budget=4.0, trump_model=tm)
 
     # add players
     app.add_player('random', AgentRandomSchieber())
     app.add_player('rule_based', AgentRuleBasedSchieber())
-    app.add_player('ismcts', AgentISMCTS(belief_model=belief_model, time_budget=4.0))
-    app.add_player('neural_ismcts', make_best_agent(with_trump_model=False))
+    app.add_player('ismcts', AgentISMCTS(belief_model=belief_model, endgame_tricks=5, time_budget=4.0))
+    app.add_player('neural_ismcts', make_best_agent(use_trump_nn=True))
     if play_model is not None:
-        app.add_player('policy', AgentPolicy(play_model=play_model))
+        app.add_player('policy', AgentPolicy(play_model=play_model, trump_model=belief_model))
     # Upgrade the default tournament endpoints ('mcts' and 'mcts_ml') to the strongest agent
-    app.add_player('mcts', make_best_agent(with_trump_model=False))
-    app.add_player('mcts_ml', make_best_agent(with_trump_model=True))
+    app.add_player('mcts', make_best_agent(use_trump_nn=True))
+    app.add_player('mcts_ml', make_best_agent(use_trump_nn=True))
     # Keep the original plain determinization MCTS available for comparison
     app.add_player('mcts_determinization', AgentDeterminizationMCTS(time_budget=4.0))
 

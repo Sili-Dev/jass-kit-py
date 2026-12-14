@@ -126,6 +126,16 @@ class PlayModel:
         val = 1.0 / (1.0 + np.exp(-np.clip(v_logit, -20.0, 20.0)))
         return logits, float(val)
 
+    def predict_values_batch(self, X: np.ndarray) -> np.ndarray:
+        """Vectorized value-head forward pass on a batch (N, NR_PLAY_FEATURES); returns values in [0, 1]."""
+        h = np.maximum(X @ self.in_wt + self.in_b, 0.0)
+        for w1t, b1, w2t, b2 in self.res_blocks:
+            r = np.maximum(h @ w1t + b1, 0.0)
+            h = np.maximum(h + (r @ w2t + b2), 0.0)
+        vh = np.maximum(h @ self.value_w1t + self.value_b1, 0.0)
+        v_logits = (vh @ self.value_w2t + self.value_b2).reshape(-1)
+        return 1.0 / (1.0 + np.exp(-np.clip(v_logits, -20.0, 20.0)))
+
     def predict_obs(self, obs: GameObservation) -> Tuple[np.ndarray, float]:
         """Returns (valid-masked policy probs [36], value in [0, 1]) from GameObservation."""
         valid = _RULE.get_valid_cards_from_obs(obs)

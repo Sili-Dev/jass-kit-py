@@ -70,7 +70,7 @@ class AgentNeuralISMCTS(Agent):
         time_budget: float = 1.0,
         iterations: Optional[int] = None,
         c_puct: float = 1.2,
-        rollout_weight: float = 0.5,
+        rollout_weight: float = 0.15,
         rollout_epsilon: float = 0.15,
         endgame_tricks: int = 6,
         endgame_samples: int = 40,

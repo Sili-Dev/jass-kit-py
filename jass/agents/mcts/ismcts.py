@@ -4,17 +4,19 @@ Information Set Monte Carlo Tree Search (SO-ISMCTS) for Jass Schieber (Block D /
 Key improvements over plain determinization MCTS:
 1. Single-Observer ISMCTS (Cowling et al.): searches a single shared tree across all determinizations
    using availability counts N_avail(child), avoiding strategy fusion.
-2. Fast 36-bit bitboard simulation (FastState): ~10-20x faster than GameSim + copy.deepcopy.
-3. Fast heuristic rollouts: realistic Jass tactics (schmieren, pulling trumps, cashing masters,
+2. Belief-weighted determinization: scores sampled hidden hands by the likelihood of the observed
+   trump declaration and push action under a trained TrumpModel (models/trump_nn.npz).
+3. Fast 36-bit bitboard simulation (FastState): ~10-20x faster than GameSim + copy.deepcopy.
+4. Fast heuristic rollouts: realistic Jass tactics (schmieren, pulling trumps, cashing masters,
    cheap winning/discarding) with small epsilon exploration instead of noisy random playouts.
-4. Exact Alpha-Beta endgame solver when <= 3 tricks (12 cards) remain.
-5. Precomputed determinization context (voids, unseen cards, slots computed once per move).
+5. Exact Alpha-Beta endgame solver when <= 3 tricks (12 cards) remain.
 """
+import bisect
 import logging
 import math
 import random
 import time
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional
 
 import numpy as np
 
@@ -31,6 +33,7 @@ from jass.agents.mcts.fast_sim import (
     one_hot_to_mask,
 )
 from jass.agents.mcts.sampling import cards_left_per_player, known_voids
+from jass.agents.trump.features import FOREHAND_INDEX, NR_FEATURES, PUSH_CLASS, encode_hands
 from jass.agents.trump.trump_model import TrumpModel
 from jass.game.const import DJ, color_offset
 from jass.game.game_observation import GameObservation
@@ -39,22 +42,44 @@ from jass.game.rule_schieber import RuleSchieber
 TOTAL_POINTS = 157.0
 
 
+def _mask_to_one_hot_row(mask: int, row: np.ndarray) -> None:
+    """Fill row[:36] with 1.0 for every bit set in mask."""
+    m = mask
+    while m:
+        lsb = m & -m
+        row[lsb.bit_length() - 1] = 1.0
+        m ^= lsb
+
+
 class Determinizer:
     """
     Precomputed determinization sampler for a single GameObservation.
-    Computes voids, unseen cards, and hand sizes once, then samples consistent FastStates in ~20 us.
+    Computes voids, per-player played cards, unseen cards, and hand sizes once, then samples
+    consistent FastStates. When `belief_model` is provided, pre-samples a pool of void-consistent
+    deals and weights them by P(observed trump / push | reconstructed initial hands) via one
+    vectorized TrumpModel forward pass (~2-3 ms setup, ~0.5 us per subsequent sample).
     """
     __slots__ = (
-        'player', 'own_hand', 'trump', 'declared_trump', 'first_player',
+        'player', 'own_hand', 'trump', 'declared_trump', 'dealer', 'forehand', 'first_player',
         't0', 't1', 't2', 'nr_in_trick', 'nr_tricks', 'p0', 'p1', 'played_mask',
-        'unseen_cards', 'slots', 'allowed_players',
+        'played_by', 'unseen_cards', 'slots', 'allowed_players',
+        '_belief_model', '_belief_pool_size', '_belief_beta',
+        '_pool_hands', '_pool_cdf',
     )
 
-    def __init__(self, obs: GameObservation):
+    def __init__(
+        self,
+        obs: GameObservation,
+        belief_model: Optional[TrumpModel] = None,
+        belief_pool_size: int = 128,
+        belief_beta: float = 0.6,
+    ):
         self.player = int(obs.player)
         self.own_hand = one_hot_to_mask(obs.hand)
         self.trump = int(obs.trump)
         self.declared_trump = int(obs.declared_trump)
+        self.dealer = int(obs.dealer)
+        self.forehand = int(obs.forehand)
         self.nr_tricks = int(obs.nr_tricks)
         self.nr_in_trick = int(obs.nr_cards_in_trick)
         self.p0 = int(obs.points[0])
@@ -72,16 +97,20 @@ class Determinizer:
             self.t0 = self.t1 = self.t2 = -1
 
         played_mask = 0
-        for i in range(self.nr_tricks + 1):
-            if i >= 9:
-                break
+        played_by = [0, 0, 0, 0]
+        for i in range(min(self.nr_tricks + 1, 9)):
+            fp = int(obs.trick_first_player[i])
             row = obs.tricks[i]
             for j in range(4):
                 c = int(row[j])
                 if c < 0:
                     break
-                played_mask |= 1 << c
+                bit = 1 << c
+                played_mask |= bit
+                if fp >= 0:
+                    played_by[(fp - j) & 3] |= bit
         self.played_mask = played_mask
+        self.played_by = played_by
 
         unseen_mask = ALL_CARDS_MASK ^ self.played_mask ^ self.own_hand
         self.unseen_cards = mask_to_cards(unseen_mask)
@@ -94,7 +123,6 @@ class Determinizer:
         other_players = [p for p in range(4) if p != self.player and self.slots[p] > 0]
         trump_jack = (int(color_offset[self.trump]) + DJ) if self.trump < 4 else -1
 
-        # For each unseen card, list the players allowed to hold it
         allowed_players: Dict[int, List[int]] = {}
         for c in self.unseen_cards:
             suit = CARD_SUIT[c]
@@ -104,23 +132,26 @@ class Determinizer:
                 allowed_players[c] = [p for p in other_players if not voids[p, suit]]
         self.allowed_players = allowed_players
 
-    def sample(self, rng: random.Random, max_attempts: int = 30) -> FastState:
-        """Sample a consistent FastState respecting card counts and known voids."""
+        self._belief_model = belief_model
+        self._belief_pool_size = belief_pool_size
+        self._belief_beta = belief_beta
+        self._pool_hands: Optional[List[List[int]]] = None
+        self._pool_cdf: Optional[List[float]] = None
+
+    def _raw_deal(self, rng: random.Random, max_attempts: int = 30) -> List[int]:
+        """Draw one void-consistent deal of 4 hand bitmasks."""
         hands = [0, 0, 0, 0]
         hands[self.player] = self.own_hand
         unseen = self.unseen_cards
-
         if not unseen:
-            return self._make_state(hands)
+            return hands
 
-        # Fast path when all cards have the same allowed players (no voids yet)
         slots = self.slots
         allowed = self.allowed_players
 
         for _ in range(max_attempts):
             free = list(slots)
             deal = [0, 0, 0, 0]
-            # Sort cards by number of allowed players (most constrained first) with random tie-break
             order = list(unseen)
             rng.shuffle(order)
             order.sort(key=lambda c: len(allowed[c]))
@@ -130,7 +161,6 @@ class Determinizer:
                 if not opts:
                     ok = False
                     break
-                # Weight by remaining free slots so marginal distribution is closer to uniform
                 total_free = sum(free[p] for p in opts)
                 r = rng.randrange(total_free)
                 chosen = opts[-1]
@@ -144,7 +174,7 @@ class Determinizer:
             if ok:
                 for p in range(4):
                     hands[p] |= deal[p]
-                return self._make_state(hands)
+                return hands
 
         # Fallback ignoring voids
         order = list(unseen)
@@ -155,9 +185,75 @@ class Determinizer:
             for _ in range(cnt):
                 hands[p] |= 1 << order[idx]
                 idx += 1
-        return self._make_state(hands)
+        return hands
+
+    def _init_belief_pool(self, rng: random.Random) -> None:
+        """
+        Pre-sample a pool of void-consistent deals and compute belief weights using the
+        TrumpModel's likelihood of the observed trump declaration (and forehand push, if any).
+        """
+        model = self._belief_model
+        if model is None or not self.unseen_cards or self.trump < 0 or self.trump > 5:
+            return
+
+        decl = self.declared_trump
+        fh_player = (self.dealer - 1) & 3 if self.dealer >= 0 else -1
+        use_decl = (0 <= decl < 4 and decl != self.player)
+        use_push = (self.forehand == 0 and 0 <= fh_player < 4 and fh_player != self.player)
+        if not use_decl and not use_push:
+            return
+
+        k = self._belief_pool_size
+        pool = [self._raw_deal(rng) for _ in range(k)]
+        weights = np.ones(k, dtype=np.float64)
+        played_by = self.played_by
+
+        if use_decl:
+            cards_batch = np.zeros((k, NR_FEATURES), dtype=np.float32)
+            can_push_decl = 1.0 if self.forehand == 1 else 0.0
+            cards_batch[:, FOREHAND_INDEX] = can_push_decl
+            pl_decl = played_by[decl]
+            for i, h in enumerate(pool):
+                _mask_to_one_hot_row(h[decl] | pl_decl, cards_batch[i])
+            feats = encode_hands(cards_batch, model.feature_set)
+            probs = model.probabilities(feats)[:, self.trump]
+            weights *= np.maximum(probs, 1e-4)
+
+        if use_push:
+            cards_batch = np.zeros((k, NR_FEATURES), dtype=np.float32)
+            cards_batch[:, FOREHAND_INDEX] = 1.0
+            pl_fh = played_by[fh_player]
+            for i, h in enumerate(pool):
+                _mask_to_one_hot_row(h[fh_player] | pl_fh, cards_batch[i])
+            feats = encode_hands(cards_batch, model.feature_set)
+            probs = model.probabilities(feats)[:, PUSH_CLASS]
+            weights *= np.maximum(probs, 1e-4)
+
+        # Temperature softening preserves diversity while favoring trump-consistent hands
+        if self._belief_beta != 1.0:
+            weights = np.power(weights, self._belief_beta)
+        total = float(weights.sum())
+        if total > 0.0 and math.isfinite(total):
+            cdf = np.cumsum(weights / total)
+            cdf[-1] = 1.0
+            self._pool_hands = pool
+            self._pool_cdf = cdf.tolist()
+
+    def sample(self, rng: random.Random, max_attempts: int = 30) -> FastState:
+        """Sample a consistent FastState respecting card counts, voids, and (optionally) trump beliefs."""
+        if self._belief_model is not None and self._pool_hands is None and self.unseen_cards:
+            self._init_belief_pool(rng)
+
+        if self._pool_hands is not None and self._pool_cdf is not None:
+            idx = bisect.bisect_left(self._pool_cdf, rng.random())
+            if idx >= len(self._pool_hands):
+                idx = len(self._pool_hands) - 1
+            return self._make_state(self._pool_hands[idx])
+
+        return self._make_state(self._raw_deal(rng, max_attempts=max_attempts))
 
     def _make_state(self, hands: List[int]) -> FastState:
+        pl = self.played_by
         return FastState(
             h0=hands[0], h1=hands[1], h2=hands[2], h3=hands[3],
             trump=self.trump,
@@ -169,6 +265,7 @@ class Determinizer:
             nr_tricks=self.nr_tricks,
             p0=self.p0, p1=self.p1,
             played_mask=self.played_mask,
+            pl0=pl[0], pl1=pl[1], pl2=pl[2], pl3=pl[3],
         )
 
 
@@ -189,8 +286,8 @@ class ISNode:
 
 class AgentISMCTS(Agent):
     """
-    Single-Observer Information Set MCTS agent with fast bitboard heuristic rollouts
-    and exact alpha-beta endgame solving (last 3 tricks).
+    Single-Observer Information Set MCTS agent with fast bitboard heuristic rollouts,
+    optional belief-weighted determinization, and exact alpha-beta endgame solving (last 3 tricks).
     """
     def __init__(
         self,
@@ -203,6 +300,8 @@ class AgentISMCTS(Agent):
         endgame_samples: int = 40,
         seed: Optional[int] = None,
         trump_model: Optional[TrumpModel] = None,
+        belief_model: Optional[TrumpModel] = None,
+        belief_beta: float = 0.6,
         trump_selector: Optional[Callable[[GameObservation], int]] = None,
     ):
         self._logger = logging.getLogger(__name__)
@@ -217,6 +316,8 @@ class AgentISMCTS(Agent):
         self._rng = random.Random(seed)
         self._rule_based = AgentRuleBasedSchieber()
         self._trump_model = trump_model
+        self._belief_model = belief_model
+        self._belief_beta = belief_beta
         self._trump_selector = trump_selector
 
     def action_trump(self, obs: GameObservation) -> int:
@@ -245,12 +346,20 @@ class AgentISMCTS(Agent):
             self._logger.warning('ISMCTS failed, playing rule based card', exc_info=True)
             return self._rule_based.action_play_card(obs)
 
+    def _make_determinizer(self, obs: GameObservation) -> Determinizer:
+        pool_size = 128 if self._iterations is not None else 256
+        return Determinizer(
+            obs,
+            belief_model=self._belief_model,
+            belief_pool_size=pool_size,
+            belief_beta=self._belief_beta,
+        )
+
     def _search_endgame(self, obs: GameObservation) -> int:
         """Exact alpha-beta minimax averaged over sampled determinizations for the last <= 3 tricks."""
-        det = Determinizer(obs)
+        det = self._make_determinizer(obs)
         deadline = time.perf_counter() + self._time_budget
         max_samples = self._endgame_samples if self._iterations is not None else 200
-        # If there are no hidden cards (last trick or 0 unseen), 1 sample is exact!
         if not det.unseen_cards:
             max_samples = 1
 
@@ -265,11 +374,10 @@ class AgentISMCTS(Agent):
             if self._iterations is None and time.perf_counter() >= deadline:
                 break
 
-        # Pick card with highest average exact minimax points
         return min(totals, key=lambda c: (-totals[c], c))
 
     def _search_ismcts(self, obs: GameObservation) -> int:
-        det = Determinizer(obs)
+        det = self._make_determinizer(obs)
         root = ISNode(None, -1, det.player)
         c_exp = self._c
         rng = self._rng
@@ -291,7 +399,6 @@ class AgentISMCTS(Agent):
             while state.nr_tricks < 9:
                 legal_mask = state.valid_cards_mask()
                 children = node.children
-                # Find legal cards not yet expanded in this node
                 untried_mask = legal_mask
                 if children:
                     m = legal_mask
@@ -360,7 +467,6 @@ class AgentISMCTS(Agent):
 
             iters += 1
 
-        # Pick child with most visits (robust child)
         if not root.children:
             return self._rule_based.action_play_card(obs)
         return min(root.children, key=lambda c: (-root.children[c].n, c))

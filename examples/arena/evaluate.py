@@ -97,6 +97,16 @@ def build_neural_ismcts_mc_trump(seed, iterations, trump_model_path):
     )
 
 
+def build_neural_ismcts_belief(seed, iterations, trump_model_path):
+    belief_path = str(REPO / 'models' / 'trump_nn.npz')
+    return AgentNeuralISMCTS(
+        play_model=play_model(str(default_play_model_path())),
+        belief_model=trump_model(belief_path),
+        iterations=iterations,
+        seed=seed,
+    )
+
+
 AGENTS = {
     'random': build_random,
     'rule_based': build_rule_based,
@@ -107,6 +117,7 @@ AGENTS = {
     'policy': build_policy,
     'neural_ismcts': build_neural_ismcts,
     'neural_ismcts_mc_trump': build_neural_ismcts_mc_trump,
+    'neural_ismcts_belief': build_neural_ismcts_belief,
 }
 
 

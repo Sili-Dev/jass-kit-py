@@ -6,6 +6,8 @@
 Example how to use flask to create a service for one or more players
 """
 import logging
+import os
+from pathlib import Path
 
 from jass.service.player_service_app import PlayerServiceApp
 from jass.agents.agent_random_schieber import AgentRandomSchieber
@@ -16,6 +18,9 @@ from jass.agents.mcts.neural_ismcts import AgentNeuralISMCTS
 from jass.agents.play.agent_policy import AgentPolicy
 from jass.agents.play.play_model import PlayModel, default_play_model_path
 from jass.agents.trump.trump_model import TrumpModel, default_model_path
+
+BELIEF_MODEL_PATH_ENV = 'JASS_BELIEF_MODEL'
+DEFAULT_BELIEF_MODEL_PATH = Path(__file__).resolve().parents[2] / 'models' / 'trump_nn.npz'
 
 
 def create_app():
@@ -33,20 +38,26 @@ def create_app():
     app = PlayerServiceApp('player_service')
 
     trump_model = load_trump_model()
+    belief_model = load_belief_model()
     play_model = load_play_model()
 
-    # Best tournament agent: Neural-Augmented ISMCTS (Policy+Value PUCT + heuristic rollout + exact endgame),
-    # gracefully falling back to fast bitboard ISMCTS if the play model is unavailable.
+    # Best tournament agent: Neural-Augmented ISMCTS (Policy+Value v2 PUCT + belief-weighted determinization
+    # + heuristic rollout + exact Alpha-Beta endgame), falling back to ISMCTS if the play model is unavailable.
     def make_best_agent(with_trump_model: bool = False):
         tm = trump_model if with_trump_model else None
         if play_model is not None:
-            return AgentNeuralISMCTS(play_model=play_model, time_budget=4.0, trump_model=tm)
-        return AgentISMCTS(time_budget=4.0, trump_model=tm)
+            return AgentNeuralISMCTS(
+                play_model=play_model,
+                belief_model=belief_model,
+                time_budget=4.0,
+                trump_model=tm,
+            )
+        return AgentISMCTS(belief_model=belief_model, time_budget=4.0, trump_model=tm)
 
     # add players
     app.add_player('random', AgentRandomSchieber())
     app.add_player('rule_based', AgentRuleBasedSchieber())
-    app.add_player('ismcts', AgentISMCTS(time_budget=4.0))
+    app.add_player('ismcts', AgentISMCTS(belief_model=belief_model, time_budget=4.0))
     app.add_player('neural_ismcts', make_best_agent(with_trump_model=False))
     if play_model is not None:
         app.add_player('policy', AgentPolicy(play_model=play_model))
@@ -66,6 +77,17 @@ def load_trump_model():
     except Exception:
         logging.getLogger(__name__).warning('No trump model at %s, selecting trump rule based',
                                             default_model_path(), exc_info=True)
+        return None
+
+
+def load_belief_model():
+    """The trained neural trump model used for belief-weighted determinization, or None if unavailable."""
+    path = Path(os.environ.get(BELIEF_MODEL_PATH_ENV, DEFAULT_BELIEF_MODEL_PATH))
+    try:
+        return TrumpModel.load(path)
+    except Exception:
+        logging.getLogger(__name__).warning('No belief model at %s, using uniform void-respecting determinization',
+                                            path, exc_info=True)
         return None
 
 

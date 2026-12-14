@@ -76,6 +76,8 @@ class AgentNeuralISMCTS(Agent):
         endgame_samples: int = 40,
         seed: Optional[int] = None,
         trump_model: Optional[TrumpModel] = None,
+        belief_model: Optional[TrumpModel] = None,
+        belief_beta: float = 0.6,
         trump_selector: Optional[Callable[[GameObservation], int]] = None,
     ):
         self._logger = logging.getLogger(__name__)
@@ -91,6 +93,8 @@ class AgentNeuralISMCTS(Agent):
         self._rng = random.Random(seed)
         self._rule_based = AgentRuleBasedSchieber()
         self._trump_model = trump_model
+        self._belief_model = belief_model
+        self._belief_beta = belief_beta
         self._trump_selector = trump_selector
 
     def action_trump(self, obs: GameObservation) -> int:
@@ -119,8 +123,17 @@ class AgentNeuralISMCTS(Agent):
             self._logger.warning('Neural ISMCTS failed, playing rule based card', exc_info=True)
             return self._rule_based.action_play_card(obs)
 
+    def _make_determinizer(self, obs: GameObservation) -> Determinizer:
+        pool_size = 128 if self._iterations is not None else 256
+        return Determinizer(
+            obs,
+            belief_model=self._belief_model,
+            belief_pool_size=pool_size,
+            belief_beta=self._belief_beta,
+        )
+
     def _search_endgame(self, obs: GameObservation) -> int:
-        det = Determinizer(obs)
+        det = self._make_determinizer(obs)
         deadline = time.perf_counter() + self._time_budget
         max_samples = self._endgame_samples if self._iterations is not None else 200
         if not det.unseen_cards:
@@ -140,7 +153,7 @@ class AgentNeuralISMCTS(Agent):
         return min(totals, key=lambda c: (-totals[c], c))
 
     def _search_neural_ismcts(self, obs: GameObservation) -> int:
-        det = Determinizer(obs)
+        det = self._make_determinizer(obs)
         voids_mask = _voids_array_to_mask(known_voids(obs))
         fh_flag = 1.0 if obs.forehand == 1 else 0.0
 

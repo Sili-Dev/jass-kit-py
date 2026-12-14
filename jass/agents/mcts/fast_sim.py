@@ -157,6 +157,7 @@ class FastState:
         't0', 't1', 't2',
         'nr_in_trick', 'nr_tricks',
         'p0', 'p1', 'played_mask',
+        'pl0', 'pl1', 'pl2', 'pl3',
     )
 
     def __init__(
@@ -166,6 +167,7 @@ class FastState:
         t0: int, t1: int, t2: int,
         nr_in_trick: int, nr_tricks: int,
         p0: int, p1: int, played_mask: int,
+        pl0: int = 0, pl1: int = 0, pl2: int = 0, pl3: int = 0,
     ):
         self.h0 = h0
         self.h1 = h1
@@ -183,6 +185,10 @@ class FastState:
         self.p0 = p0
         self.p1 = p1
         self.played_mask = played_mask
+        self.pl0 = pl0
+        self.pl1 = pl1
+        self.pl2 = pl2
+        self.pl3 = pl3
 
     @classmethod
     def from_game_state(cls, state: GameState) -> 'FastState':
@@ -195,6 +201,18 @@ class FastState:
 
         nr_tricks = int(state.nr_tricks)
         nr_in_trick = int(state.nr_cards_in_trick)
+        pl = [0, 0, 0, 0]
+        for i in range(min(nr_tricks + 1, 9)):
+            fp = int(state.trick_first_player[i])
+            if fp < 0:
+                continue
+            row = state.tricks[i]
+            for j in range(4):
+                c = int(row[j])
+                if c < 0:
+                    break
+                pl[(fp - j) & 3] |= 1 << c
+
         if nr_tricks < 9:
             first_player = int(state.trick_first_player[nr_tricks])
             if first_player < 0:
@@ -219,6 +237,7 @@ class FastState:
             p0=int(state.points[0]),
             p1=int(state.points[1]),
             played_mask=played_mask,
+            pl0=pl[0], pl1=pl[1], pl2=pl[2], pl3=pl[3],
         )
 
     def copy(self) -> 'FastState':
@@ -228,6 +247,7 @@ class FastState:
             self.t0, self.t1, self.t2,
             self.nr_in_trick, self.nr_tricks,
             self.p0, self.p1, self.played_mask,
+            self.pl0, self.pl1, self.pl2, self.pl3,
         )
 
     def hand_of(self, p: int) -> int:
@@ -238,6 +258,15 @@ class FastState:
         if p == 2:
             return self.h2
         return self.h3
+
+    def played_of(self, p: int) -> int:
+        if p == 0:
+            return self.pl0
+        if p == 1:
+            return self.pl1
+        if p == 2:
+            return self.pl2
+        return self.pl3
 
     def is_done(self) -> bool:
         return self.nr_tricks == 9
@@ -294,12 +323,16 @@ class FastState:
         p = self.player
         if p == 0:
             self.h0 ^= bit
+            self.pl0 |= bit
         elif p == 1:
             self.h1 ^= bit
+            self.pl1 |= bit
         elif p == 2:
             self.h2 ^= bit
+            self.pl2 |= bit
         else:
             self.h3 ^= bit
+            self.pl3 |= bit
         self.played_mask |= bit
 
         n = self.nr_in_trick

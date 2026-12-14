@@ -16,7 +16,7 @@ from typing import List, Set, Tuple
 import numpy as np
 
 from jass.agents.mcts.fast_sim import CARD_SUIT, FastState
-from jass.agents.play.features import NR_PLAY_FEATURES, fast_state_to_play_features
+from jass.agents.play.features import NR_PLAY_FEATURES, fast_state_to_play_features, permute_suits_batch
 from jass.agents.play.play_model import PlayModel
 from jass.game.const import card_ids
 
@@ -224,8 +224,9 @@ def train_and_export(
 
         for start in range(0, n_train, batch_size):
             idx = perm[start:start + batch_size]
-            xb = torch.from_numpy(X_tr[idx])
-            ycb = torch.from_numpy(yc_tr[idx])
+            xb_np, ycb_np = permute_suits_batch(X_tr[idx], yc_tr[idx], int(rng.integers(24)))
+            xb = torch.from_numpy(xb_np)
+            ycb = torch.from_numpy(ycb_np)
             yvb = torch.from_numpy(yv_tr[idx])
             valid_mask = xb[:, 36:72] > 0.5
 
@@ -280,30 +281,29 @@ def train_and_export(
         if val_total < best_val_loss:
             best_val_loss = val_total
             best_state = {k: v.detach().cpu().numpy().copy() for k, v in net.state_dict().items()}
+            res_blocks = [
+                (
+                    best_state[f'blocks.{k}.0.weight'],
+                    best_state[f'blocks.{k}.0.bias'],
+                    best_state[f'blocks.{k}.2.weight'],
+                    best_state[f'blocks.{k}.2.bias'],
+                )
+                for k in range(nr_blocks)
+            ]
+            model = PlayModel(
+                in_w=best_state['in_fc.weight'],
+                in_b=best_state['in_fc.bias'],
+                res_blocks=res_blocks,
+                policy_w=best_state['policy_head.weight'],
+                policy_b=best_state['policy_head.bias'],
+                value_w1=best_state['value_fc1.weight'],
+                value_b1=best_state['value_fc1.bias'],
+                value_w2=best_state['value_fc2.weight'],
+                value_b2=best_state['value_fc2.bias'],
+            )
+            model.save(out_path)
 
-    # Export best weights to pure-NumPy PlayModel
-    res_blocks = [
-        (
-            best_state[f'blocks.{k}.0.weight'],
-            best_state[f'blocks.{k}.0.bias'],
-            best_state[f'blocks.{k}.2.weight'],
-            best_state[f'blocks.{k}.2.bias'],
-        )
-        for k in range(nr_blocks)
-    ]
-    model = PlayModel(
-        in_w=best_state['in_fc.weight'],
-        in_b=best_state['in_fc.bias'],
-        res_blocks=res_blocks,
-        policy_w=best_state['policy_head.weight'],
-        policy_b=best_state['policy_head.bias'],
-        value_w1=best_state['value_fc1.weight'],
-        value_b1=best_state['value_fc1.bias'],
-        value_w2=best_state['value_fc2.weight'],
-        value_b2=best_state['value_fc2.bias'],
-    )
-    model.save(out_path)
-    print(f'Saved PlayModel to {out_path} ({out_path.stat().st_size / 1024:.1f} KB)', flush=True)
+    print(f'Saved best PlayModel to {out_path} ({out_path.stat().st_size / 1024:.1f} KB)', flush=True)
 
 
 def main():

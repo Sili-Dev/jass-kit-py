@@ -174,3 +174,59 @@ def test_ismcts_and_neural_ismcts_play_full_legal_game():
         assert valid[card] == 1
         sim.action_play_card(card)
     assert sim.state.points.sum() == 157
+
+
+def test_suit_permutation_equivariance():
+    from jass.agents.play.features import permute_suits_batch
+
+    rule = RuleSchieber()
+    sim = GameSim(rule=rule)
+    sim.init_from_cards(DealingCardSeededStrategy(15).deal_cards(0), dealer=0)
+    sim.action_trump(1)
+    for _ in range(5):
+        obs = sim.get_observation()
+        valid = np.flatnonzero(rule.get_valid_cards_from_obs(obs))
+        c = int(valid[0])
+        x = obs_to_play_features(obs)[None, :]
+        y = np.array([c], dtype=np.int64)
+        for p_idx in range(24):
+            xp, yp = permute_suits_batch(x, y, p_idx)
+            # Permuted card must still be marked valid in xp[:, 36:72] and in hand xp[:, 0:36]
+            assert xp[0, 36 + yp[0]] == 1.0
+            assert xp[0, yp[0]] == 1.0
+            # Total number of cards in hand and valid set preserved
+            assert xp[0, 0:36].sum() == x[0, 0:36].sum()
+            assert xp[0, 36:72].sum() == x[0, 36:72].sum()
+        sim.action_play_card(c)
+
+
+def test_belief_weighted_determinizer():
+    from jass.agents.mcts.ismcts import Determinizer
+    from jass.agents.trump.trump_model import TrumpModel
+
+    trump_nn_path = Path(__file__).resolve().parents[2] / 'models' / 'trump_nn.npz'
+    if not trump_nn_path.exists():
+        return
+    belief_model = TrumpModel.load(trump_nn_path)
+    rule = RuleSchieber()
+    sim = GameSim(rule=rule)
+    sim.init_from_cards(DealingCardSeededStrategy(16).deal_cards(0), dealer=0)
+    sim.action_trump(PUSH)
+    sim.action_trump(2)
+    # Play one card so player to move is NOT the trump declarer
+    obs = sim.get_observation()
+    sim.action_play_card(int(np.flatnonzero(rule.get_valid_cards_from_obs(obs))[0]))
+    obs = sim.get_observation()
+
+    det = Determinizer(obs, belief_model=belief_model, belief_pool_size=32, belief_beta=0.6)
+    rng = random.Random(42)
+    fs = det.sample(rng)
+    assert det._pool_hands is not None and len(det._pool_hands) == 32
+    # Total cards across all 4 hands + played_mask must be all 36 cards with no overlap
+    all_h = fs.h0 | fs.h1 | fs.h2 | fs.h3
+    assert (all_h | fs.played_mask) == (1 << 36) - 1
+    assert (all_h & fs.played_mask) == 0
+    # Reconstructed initial hands each have 9 cards
+    for p in range(4):
+        assert (fs.hand_of(p) | fs.played_of(p)).bit_count() == 9
+

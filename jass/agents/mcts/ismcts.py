@@ -33,6 +33,7 @@ from jass.agents.mcts.fast_sim import (
     one_hot_to_mask,
 )
 from jass.agents.mcts.sampling import cards_left_per_player, known_voids
+from jass.agents.play.belief_model import BeliefModel
 from jass.agents.trump.features import FOREHAND_INDEX, NR_FEATURES, PUSH_CLASS, encode_hands
 from jass.agents.trump.trump_model import TrumpModel
 from jass.game.const import DJ, color_offset
@@ -55,14 +56,19 @@ class Determinizer:
     """
     Precomputed determinization sampler for a single GameObservation.
     Computes voids, per-player played cards, unseen cards, and hand sizes once, then samples
-    consistent FastStates. When `belief_model` is provided, pre-samples a pool of void-consistent
-    deals and weights them by P(observed trump / push | reconstructed initial hands) via one
-    vectorized TrumpModel forward pass (~2-3 ms setup, ~0.5 us per subsequent sample).
+    consistent FastStates.
+
+    Supports two belief modes:
+      1. `card_belief_model` (BeliefModel): predicts P(player p holds card c | full play history + trump)
+         in ~0.1 ms once per move and weights every card assignment by `free[p] * P(p, c)^beta`.
+      2. `belief_model` (TrumpModel): pre-samples a pool of void-consistent deals and weights them by
+         P(observed trump / push | reconstructed initial hands) when `card_belief_model` is not given.
     """
     __slots__ = (
         'player', 'own_hand', 'trump', 'declared_trump', 'dealer', 'forehand', 'first_player',
         't0', 't1', 't2', 'nr_in_trick', 'nr_tricks', 'p0', 'p1', 'played_mask',
         'played_by', 'unseen_cards', 'slots', 'allowed_players',
+        '_card_weights',
         '_belief_model', '_belief_pool_size', '_belief_beta',
         '_pool_hands', '_pool_cdf',
     )
@@ -73,6 +79,8 @@ class Determinizer:
         belief_model: Optional[TrumpModel] = None,
         belief_pool_size: int = 128,
         belief_beta: float = 0.6,
+        card_belief_model: Optional[BeliefModel] = None,
+        card_belief_beta: float = 0.7,
     ):
         self.player = int(obs.player)
         self.own_hand = one_hot_to_mask(obs.hand)
@@ -132,14 +140,21 @@ class Determinizer:
                 allowed_players[c] = [p for p in other_players if not voids[p, suit]]
         self.allowed_players = allowed_players
 
-        self._belief_model = belief_model
+        self._card_weights: Optional[List[List[float]]] = None
+        if card_belief_model is not None and self.unseen_cards:
+            probs = card_belief_model.predict_obs(obs)  # (4, 36)
+            probs = np.power(np.maximum(probs, 1e-3), card_belief_beta)
+            self._card_weights = probs.tolist()
+
+        # Only use the TrumpModel pool if no full card_belief_model is provided
+        self._belief_model = belief_model if self._card_weights is None else None
         self._belief_pool_size = belief_pool_size
         self._belief_beta = belief_beta
         self._pool_hands: Optional[List[List[int]]] = None
         self._pool_cdf: Optional[List[float]] = None
 
     def _raw_deal(self, rng: random.Random, max_attempts: int = 30) -> List[int]:
-        """Draw one void-consistent deal of 4 hand bitmasks."""
+        """Draw one void-consistent deal of 4 hand bitmasks (optionally weighted by card beliefs)."""
         hands = [0, 0, 0, 0]
         hands[self.player] = self.own_hand
         unseen = self.unseen_cards
@@ -148,6 +163,7 @@ class Determinizer:
 
         slots = self.slots
         allowed = self.allowed_players
+        cw = self._card_weights
 
         for _ in range(max_attempts):
             free = list(slots)
@@ -161,14 +177,27 @@ class Determinizer:
                 if not opts:
                     ok = False
                     break
-                total_free = sum(free[p] for p in opts)
-                r = rng.randrange(total_free)
-                chosen = opts[-1]
-                for p in opts:
-                    r -= free[p]
-                    if r < 0:
-                        chosen = p
-                        break
+                if len(opts) == 1:
+                    chosen = opts[0]
+                elif cw is not None:
+                    w0 = free[opts[0]] * cw[opts[0]][c]
+                    if len(opts) == 2:
+                        w1 = free[opts[1]] * cw[opts[1]][c]
+                        chosen = opts[0] if rng.random() * (w0 + w1) < w0 else opts[1]
+                    else:
+                        w1 = free[opts[1]] * cw[opts[1]][c]
+                        w2 = free[opts[2]] * cw[opts[2]][c]
+                        r = rng.random() * (w0 + w1 + w2)
+                        chosen = opts[0] if r < w0 else (opts[1] if r < w0 + w1 else opts[2])
+                else:
+                    total_free = sum(free[p] for p in opts)
+                    r = rng.randrange(total_free)
+                    chosen = opts[-1]
+                    for p in opts:
+                        r -= free[p]
+                        if r < 0:
+                            chosen = p
+                            break
                 deal[chosen] |= 1 << c
                 free[chosen] -= 1
             if ok:
@@ -302,6 +331,8 @@ class AgentISMCTS(Agent):
         trump_model: Optional[TrumpModel] = None,
         belief_model: Optional[TrumpModel] = None,
         belief_beta: float = 0.6,
+        card_belief_model: Optional[BeliefModel] = None,
+        card_belief_beta: float = 0.7,
         trump_selector: Optional[Callable[[GameObservation], int]] = None,
     ):
         self._logger = logging.getLogger(__name__)
@@ -318,6 +349,8 @@ class AgentISMCTS(Agent):
         self._trump_model = trump_model
         self._belief_model = belief_model
         self._belief_beta = belief_beta
+        self._card_belief_model = card_belief_model
+        self._card_belief_beta = card_belief_beta
         self._trump_selector = trump_selector
 
     def action_trump(self, obs: GameObservation) -> int:
@@ -353,6 +386,8 @@ class AgentISMCTS(Agent):
             belief_model=self._belief_model,
             belief_pool_size=pool_size,
             belief_beta=self._belief_beta,
+            card_belief_model=self._card_belief_model,
+            card_belief_beta=self._card_belief_beta,
         )
 
     def _search_endgame(self, obs: GameObservation) -> int:

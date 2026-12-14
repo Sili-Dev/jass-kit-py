@@ -22,6 +22,7 @@ COPY examples/service ./service
 COPY models ./models
 ENV JASS_TRUMP_MODEL=/app/models/trump_linear.npz \
     JASS_BELIEF_MODEL=/app/models/trump_nn.npz \
+    JASS_CARD_BELIEF_MODEL=/app/models/belief.npz \
     JASS_PLAY_MODEL=/app/models/play_pv.npz
 
 RUN useradd --create-home --uid 1000 jass

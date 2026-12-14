@@ -26,6 +26,7 @@ from jass.agents.mcts.fast_sim import (
 )
 from jass.agents.mcts.ismcts import Determinizer, TOTAL_POINTS
 from jass.agents.mcts.sampling import known_voids
+from jass.agents.play.belief_model import BeliefModel
 from jass.agents.play.play_model import PlayModel
 from jass.agents.trump.trump_model import TrumpModel
 from jass.game.game_observation import GameObservation
@@ -78,6 +79,8 @@ class AgentNeuralISMCTS(Agent):
         trump_model: Optional[TrumpModel] = None,
         belief_model: Optional[TrumpModel] = None,
         belief_beta: float = 0.6,
+        card_belief_model: Optional[BeliefModel] = None,
+        card_belief_beta: float = 0.7,
         trump_selector: Optional[Callable[[GameObservation], int]] = None,
     ):
         self._logger = logging.getLogger(__name__)
@@ -95,6 +98,8 @@ class AgentNeuralISMCTS(Agent):
         self._trump_model = trump_model
         self._belief_model = belief_model
         self._belief_beta = belief_beta
+        self._card_belief_model = card_belief_model
+        self._card_belief_beta = card_belief_beta
         self._trump_selector = trump_selector
 
     def action_trump(self, obs: GameObservation) -> int:
@@ -130,6 +135,8 @@ class AgentNeuralISMCTS(Agent):
             belief_model=self._belief_model,
             belief_pool_size=pool_size,
             belief_beta=self._belief_beta,
+            card_belief_model=self._card_belief_model,
+            card_belief_beta=self._card_belief_beta,
         )
 
     def _search_endgame(self, obs: GameObservation) -> int:

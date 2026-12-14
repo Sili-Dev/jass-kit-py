@@ -267,3 +267,46 @@ def test_endgame_tt_matches_no_tt():
         assert val == endgame_alphabeta(nxt, max_team, 0, 157, tt=None)
 
 
+def test_card_belief_model_and_determinizer():
+    from jass.agents.mcts.ismcts import Determinizer
+    from jass.agents.play.belief_model import BeliefModel
+
+    rng_np = np.random.default_rng(0)
+    h = 32
+    bm = BeliefModel(
+        in_w=rng_np.normal(0, 0.05, (h, NR_PLAY_FEATURES)).astype(np.float32),
+        in_b=np.zeros(h, dtype=np.float32),
+        res_blocks=[(
+            rng_np.normal(0, 0.05, (h, h)).astype(np.float32),
+            np.zeros(h, dtype=np.float32),
+            rng_np.normal(0, 0.05, (h, h)).astype(np.float32),
+            np.zeros(h, dtype=np.float32),
+        )],
+        out_w=rng_np.normal(0, 0.05, (36 * 3, h)).astype(np.float32),
+        out_b=np.zeros(36 * 3, dtype=np.float32),
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp) / 'belief.npz'
+        bm.save(p)
+        loaded = BeliefModel.load(p)
+
+    rule = RuleSchieber()
+    sim = GameSim(rule=rule)
+    sim.init_from_cards(DealingCardSeededStrategy(19).deal_cards(0), dealer=0)
+    sim.action_trump(0)
+    obs = sim.get_observation()
+    p1 = bm.predict_obs(obs)
+    p2 = loaded.predict_obs(obs)
+    assert p1.shape == (4, 36)
+    np.testing.assert_allclose(p1, p2, atol=1e-6)
+    assert np.all(p1[obs.player] == 0.0)
+    np.testing.assert_allclose(p1.sum(axis=0), np.ones(36), atol=1e-5)
+
+    det = Determinizer(obs, card_belief_model=loaded, card_belief_beta=0.7)
+    fs = det.sample(random.Random(3))
+    all_h = fs.h0 | fs.h1 | fs.h2 | fs.h3
+    assert (all_h | fs.played_mask) == (1 << 36) - 1
+    assert (all_h & fs.played_mask) == 0
+
+
+

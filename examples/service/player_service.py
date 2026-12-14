@@ -11,6 +11,10 @@ from jass.service.player_service_app import PlayerServiceApp
 from jass.agents.agent_random_schieber import AgentRandomSchieber
 from jass.agents.agent_rule_based_schieber import AgentRuleBasedSchieber
 from jass.agents.mcts.agent_determinization_mcts import AgentDeterminizationMCTS
+from jass.agents.mcts.ismcts import AgentISMCTS
+from jass.agents.mcts.neural_ismcts import AgentNeuralISMCTS
+from jass.agents.play.agent_policy import AgentPolicy
+from jass.agents.play.play_model import PlayModel, default_play_model_path
 from jass.agents.trump.trump_model import TrumpModel, default_model_path
 
 
@@ -28,14 +32,29 @@ def create_app():
     # create and configure the app
     app = PlayerServiceApp('player_service')
 
-    # you could use a configuration file to load additional variables
-    # app.config.from_pyfile('my_player_service.cfg', silent=False)
+    trump_model = load_trump_model()
+    play_model = load_play_model()
 
-    # add some players
+    # Best tournament agent: Neural-Augmented ISMCTS (Policy+Value PUCT + heuristic rollout + exact endgame),
+    # gracefully falling back to fast bitboard ISMCTS if the play model is unavailable.
+    def make_best_agent(with_trump_model: bool = False):
+        tm = trump_model if with_trump_model else None
+        if play_model is not None:
+            return AgentNeuralISMCTS(play_model=play_model, time_budget=4.0, trump_model=tm)
+        return AgentISMCTS(time_budget=4.0, trump_model=tm)
+
+    # add players
     app.add_player('random', AgentRandomSchieber())
     app.add_player('rule_based', AgentRuleBasedSchieber())
-    app.add_player('mcts', AgentDeterminizationMCTS(time_budget=4.0))
-    app.add_player('mcts_ml', AgentDeterminizationMCTS(time_budget=4.0, trump_model=load_trump_model()))
+    app.add_player('ismcts', AgentISMCTS(time_budget=4.0))
+    app.add_player('neural_ismcts', make_best_agent(with_trump_model=False))
+    if play_model is not None:
+        app.add_player('policy', AgentPolicy(play_model=play_model))
+    # Upgrade the default tournament endpoints ('mcts' and 'mcts_ml') to the strongest agent
+    app.add_player('mcts', make_best_agent(with_trump_model=False))
+    app.add_player('mcts_ml', make_best_agent(with_trump_model=True))
+    # Keep the original plain determinization MCTS available for comparison
+    app.add_player('mcts_determinization', AgentDeterminizationMCTS(time_budget=4.0))
 
     return app
 
@@ -45,12 +64,21 @@ def load_trump_model():
     try:
         return TrumpModel.load()
     except Exception:
-        logging.getLogger(__name__).warning('No trump model at %s, mcts_ml selects trump rule based',
+        logging.getLogger(__name__).warning('No trump model at %s, selecting trump rule based',
                                             default_model_path(), exc_info=True)
         return None
 
 
-if __name__ == '__main__':
-   app = create_app()
-   app.run()
+def load_play_model():
+    """The trained Policy+Value card-play model, or None if it cannot be loaded, so the service always starts."""
+    try:
+        return PlayModel.load()
+    except Exception:
+        logging.getLogger(__name__).warning('No play model at %s, falling back to ISMCTS without neural priors',
+                                            default_play_model_path(), exc_info=True)
+        return None
 
+
+if __name__ == '__main__':
+    app = create_app()
+    app.run()

@@ -20,7 +20,8 @@ COPY examples/service ./service
 
 # trained models; the package is installed into site-packages, so tell it where they are
 COPY models ./models
-ENV JASS_TRUMP_MODEL=/app/models/trump_linear.npz
+ENV JASS_TRUMP_MODEL=/app/models/trump_linear.npz \
+    JASS_PLAY_MODEL=/app/models/play_pv.npz
 
 RUN useradd --create-home --uid 1000 jass
 USER jass

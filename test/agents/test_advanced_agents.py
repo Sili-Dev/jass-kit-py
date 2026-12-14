@@ -1,0 +1,176 @@
+"""
+Unit tests for the fast bitboard simulator, ISMCTS, Monte Carlo trump selector,
+card-play features, PlayModel, and Neural-Augmented ISMCTS.
+"""
+import random
+import tempfile
+from pathlib import Path
+
+import numpy as np
+
+from jass.agents.mcts.fast_sim import (
+    FastState,
+    endgame_action_values,
+    fast_heuristic_rollout,
+    fast_random_rollout,
+    mask_to_cards,
+)
+from jass.agents.mcts.ismcts import AgentISMCTS
+from jass.agents.mcts.neural_ismcts import AgentNeuralISMCTS
+from jass.agents.play.agent_policy import AgentPolicy
+from jass.agents.play.features import (
+    NR_PLAY_FEATURES,
+    fast_state_to_play_features,
+    obs_to_play_features,
+)
+from jass.agents.play.play_model import PlayModel
+from jass.agents.trump.mc_trump import MonteCarloTrumpSelector
+from jass.arena.dealing_card_seeded_strategy import DealingCardSeededStrategy
+from jass.game.const import PUSH, MAX_TRUMP
+from jass.game.game_sim import GameSim
+from jass.game.rule_schieber import RuleSchieber
+
+
+def _dummy_play_model(seed: int = 0) -> PlayModel:
+    rng = np.random.default_rng(seed)
+    h, vh = 32, 16
+    return PlayModel(
+        in_w=rng.normal(0, 0.05, (h, NR_PLAY_FEATURES)).astype(np.float32),
+        in_b=np.zeros(h, dtype=np.float32),
+        res_blocks=[
+            (
+                rng.normal(0, 0.05, (h, h)).astype(np.float32),
+                np.zeros(h, dtype=np.float32),
+                rng.normal(0, 0.05, (h, h)).astype(np.float32),
+                np.zeros(h, dtype=np.float32),
+            )
+        ],
+        policy_w=rng.normal(0, 0.05, (36, h)).astype(np.float32),
+        policy_b=np.zeros(36, dtype=np.float32),
+        value_w1=rng.normal(0, 0.05, (vh, h)).astype(np.float32),
+        value_b1=np.zeros(vh, dtype=np.float32),
+        value_w2=rng.normal(0, 0.05, (1, vh)).astype(np.float32),
+        value_b2=np.zeros(1, dtype=np.float32),
+    )
+
+
+def test_fast_sim_matches_rule_schieber():
+    rule = RuleSchieber()
+    dealing = DealingCardSeededStrategy(42)
+    rng = random.Random(7)
+    for g in range(30):
+        sim = GameSim(rule=rule)
+        sim.init_from_cards(dealing.deal_cards(g), dealer=g % 4)
+        sim.action_trump(g % 6)
+        fs = FastState.from_game_state(sim.state)
+        while not sim.is_done():
+            v_ref = set(np.flatnonzero(rule.get_valid_cards_from_state(sim.state)).tolist())
+            v_fast = set(mask_to_cards(fs.valid_cards_mask()))
+            assert v_ref == v_fast
+            assert fs.player == sim.state.player
+            c = rng.choice(sorted(v_ref))
+            sim.action_play_card(c)
+            fs.play_card(c)
+        assert fs.p0 == sim.state.points[0]
+        assert fs.p1 == sim.state.points[1]
+        assert fs.p0 + fs.p1 == 157
+
+
+def test_fast_rollouts_sum_to_157():
+    rule = RuleSchieber()
+    sim = GameSim(rule=rule)
+    sim.init_from_cards(DealingCardSeededStrategy(10).deal_cards(0), dealer=0)
+    sim.action_trump(2)
+    fs = FastState.from_game_state(sim.state)
+    rng = random.Random(1)
+    p0, p1 = fast_random_rollout(fs.copy(), rng)
+    assert p0 + p1 == 157
+    p0, p1 = fast_heuristic_rollout(fs.copy(), rng)
+    assert p0 + p1 == 157
+
+
+def test_endgame_alphabeta_exact():
+    rule = RuleSchieber()
+    sim = GameSim(rule=rule)
+    sim.init_from_cards(DealingCardSeededStrategy(11).deal_cards(0), dealer=0)
+    sim.action_trump(0)
+    fs = FastState.from_game_state(sim.state)
+    for _ in range(28):  # 2 tricks left
+        fs.play_card(mask_to_cards(fs.valid_cards_mask())[0])
+    vals = endgame_action_values(fs)
+    assert set(vals.keys()) == set(mask_to_cards(fs.valid_cards_mask()))
+    for v in vals.values():
+        assert 0 <= v <= 157
+
+
+def test_obs_and_fast_state_features_match():
+    rule = RuleSchieber()
+    sim = GameSim(rule=rule)
+    sim.init_from_cards(DealingCardSeededStrategy(12).deal_cards(0), dealer=1)
+    sim.action_trump(3)
+    rng = random.Random(9)
+    for _ in range(15):
+        obs = sim.get_observation()
+        fs = FastState.from_game_state(sim.state)
+        f_obs = obs_to_play_features(obs)
+        from jass.agents.mcts.sampling import known_voids
+        from jass.agents.mcts.neural_ismcts import _voids_array_to_mask
+        vm = _voids_array_to_mask(known_voids(obs))
+        f_fs = fast_state_to_play_features(fs, voids_mask=vm, forehand_declared=1.0)
+        assert f_obs.shape == (NR_PLAY_FEATURES,)
+        np.testing.assert_allclose(f_obs, f_fs, atol=1e-6)
+        valid = np.flatnonzero(rule.get_valid_cards_from_obs(obs))
+        sim.action_play_card(int(rng.choice(valid.tolist())))
+
+
+def test_play_model_save_load_and_predict():
+    model = _dummy_play_model()
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp) / 'play.npz'
+        model.save(p)
+        loaded = PlayModel.load(p)
+
+    rule = RuleSchieber()
+    sim = GameSim(rule=rule)
+    sim.init_from_cards(DealingCardSeededStrategy(13).deal_cards(0), dealer=0)
+    sim.action_trump(1)
+    obs = sim.get_observation()
+    p1, v1 = model.predict_obs(obs)
+    p2, v2 = loaded.predict_obs(obs)
+    np.testing.assert_allclose(p1, p2, atol=1e-6)
+    assert abs(v1 - v2) < 1e-6
+    assert 0.0 <= v1 <= 1.0
+    assert abs(p1.sum() - 1.0) < 1e-5
+
+
+def test_ismcts_and_neural_ismcts_play_full_legal_game():
+    rule = RuleSchieber()
+    model = _dummy_play_model()
+    agents = [
+        AgentISMCTS(iterations=20, endgame_samples=5, seed=1),
+        AgentNeuralISMCTS(play_model=model, iterations=20, endgame_samples=5, seed=2),
+        AgentPolicy(play_model=model),
+        AgentISMCTS(
+            iterations=20,
+            endgame_samples=5,
+            seed=3,
+            trump_selector=MonteCarloTrumpSelector(samples=5, seed=4).action_trump,
+        ),
+    ]
+    sim = GameSim(rule=rule)
+    sim.init_from_cards(DealingCardSeededStrategy(14).deal_cards(0), dealer=0)
+    t = agents[sim.state.player].action_trump(sim.get_observation())
+    assert t == PUSH or 0 <= t <= MAX_TRUMP
+    sim.action_trump(t)
+    if t == PUSH:
+        t2 = agents[sim.state.player].action_trump(sim.get_observation())
+        assert 0 <= t2 <= MAX_TRUMP
+        sim.action_trump(t2)
+
+    while not sim.is_done():
+        obs = sim.get_observation()
+        valid = rule.get_valid_cards_from_obs(obs)
+        card = agents[sim.state.player].action_play_card(obs)
+        assert valid[card] == 1
+        sim.action_play_card(card)
+    assert sim.state.points.sum() == 157

@@ -22,6 +22,11 @@ from pathlib import Path
 from jass.agents.agent_random_schieber import AgentRandomSchieber
 from jass.agents.agent_rule_based_schieber import AgentRuleBasedSchieber
 from jass.agents.mcts.agent_determinization_mcts import AgentDeterminizationMCTS
+from jass.agents.mcts.ismcts import AgentISMCTS
+from jass.agents.mcts.neural_ismcts import AgentNeuralISMCTS
+from jass.agents.play.agent_policy import AgentPolicy
+from jass.agents.play.play_model import PlayModel, default_play_model_path
+from jass.agents.trump.mc_trump import MonteCarloTrumpSelector
 from jass.agents.trump.trump_model import TrumpModel, default_model_path
 from jass.arena.evaluation import evaluate
 
@@ -45,6 +50,12 @@ def trump_model(path: str) -> TrumpModel:
     return TrumpModel.load(path)
 
 
+@functools.lru_cache(maxsize=None)
+def play_model(path: str) -> PlayModel:
+    """Loaded once per worker process and path."""
+    return PlayModel.load(path)
+
+
 def build_mcts(seed, iterations, trump_model_path):
     return AgentDeterminizationMCTS(iterations=iterations, seed=seed)
 
@@ -53,11 +64,49 @@ def build_mcts_ml(seed, iterations, trump_model_path):
     return AgentDeterminizationMCTS(iterations=iterations, seed=seed, trump_model=trump_model(trump_model_path))
 
 
+def build_ismcts(seed, iterations, trump_model_path):
+    return AgentISMCTS(iterations=iterations, seed=seed)
+
+
+def build_ismcts_mc_trump(seed, iterations, trump_model_path):
+    return AgentISMCTS(
+        iterations=iterations,
+        seed=seed,
+        trump_selector=MonteCarloTrumpSelector(samples=30, seed=seed + 10000).action_trump,
+    )
+
+
+def build_policy(seed, iterations, trump_model_path):
+    return AgentPolicy(play_model=play_model(str(default_play_model_path())))
+
+
+def build_neural_ismcts(seed, iterations, trump_model_path):
+    return AgentNeuralISMCTS(
+        play_model=play_model(str(default_play_model_path())),
+        iterations=iterations,
+        seed=seed,
+    )
+
+
+def build_neural_ismcts_mc_trump(seed, iterations, trump_model_path):
+    return AgentNeuralISMCTS(
+        play_model=play_model(str(default_play_model_path())),
+        iterations=iterations,
+        seed=seed,
+        trump_selector=MonteCarloTrumpSelector(samples=30, seed=seed + 10000).action_trump,
+    )
+
+
 AGENTS = {
     'random': build_random,
     'rule_based': build_rule_based,
     'mcts': build_mcts,
     'mcts_ml': build_mcts_ml,
+    'ismcts': build_ismcts,
+    'ismcts_mc_trump': build_ismcts_mc_trump,
+    'policy': build_policy,
+    'neural_ismcts': build_neural_ismcts,
+    'neural_ismcts_mc_trump': build_neural_ismcts_mc_trump,
 }
 
 

@@ -30,7 +30,9 @@ setup(
         # only needed to train models (jass.train), never in the bot image
         'train': ['pandas', 'scikit-learn'],
         # only needed to train the neural trump model (jass.train.trump.train_nn), never in the bot image
-        'train-nn': ['pandas', 'scikit-learn', 'tensorflow', 'matplotlib']
+        'train-nn': ['pandas', 'scikit-learn', 'tensorflow', 'matplotlib'],
+        # only needed to train the policy+value card-play model (jass.train.play.train_play), never in the bot image
+        'train-play': ['torch'],
     },
     python_requires='>=3.6'
 )

@@ -21,7 +21,7 @@ from jass.agents.play.play_model import PlayModel, default_play_model_path
 from jass.agents.trump.trump_model import TrumpModel, default_model_path
 
 BELIEF_MODEL_PATH_ENV = 'JASS_BELIEF_MODEL'
-DEFAULT_BELIEF_MODEL_PATH = Path(__file__).resolve().parents[2] / 'models' / 'trump_nn.npz'
+DEFAULT_BELIEF_MODEL_PATH = Path(__file__).resolve().parents[2] / 'models' / 'trump_v2.npz'
 
 
 def create_app():
@@ -43,26 +43,30 @@ def create_app():
     card_belief_model = load_card_belief_model()
     play_model = load_play_model()
 
-    # Best tournament agent: Neural-Augmented ISMCTS (Policy+Value v2 PUCT, Card-Location Belief Network,
-    # 4-trick exact Alpha-Beta endgame, and hybrid value/rollout evaluation), falling back gracefully.
-    def make_best_agent(with_trump_model: bool = False):
-        tm = (belief_model or trump_model) if with_trump_model else None
+    # Use the suit-equivariant strong-player trump_v2.npz (80.9% acc, +2.71 pts/deal vs rule-based)
+    best_trump_model = belief_model if belief_model is not None else trump_model
+
+    # Best tournament agent: Neural-Augmented ISMCTS (Policy+Value v3 PUCT c_puct=1.6, rollout_weight=0.25,
+    # Card-Location Belief Network, 4-trick exact Alpha-Beta endgame, and trump_v2.npz).
+    def make_best_agent():
         if play_model is not None:
             return AgentNeuralISMCTS(
                 play_model=play_model,
                 belief_model=belief_model,
                 card_belief_model=card_belief_model,
+                c_puct=1.6,
                 rollout_weight=0.25,
+                card_belief_beta=0.7,
                 endgame_tricks=5,
                 time_budget=4.0,
-                trump_model=tm,
+                trump_model=best_trump_model,
             )
         return AgentISMCTS(
             belief_model=belief_model,
             card_belief_model=card_belief_model,
             endgame_tricks=5,
             time_budget=4.0,
-            trump_model=tm,
+            trump_model=best_trump_model,
         )
 
     # add players
@@ -73,13 +77,14 @@ def create_app():
         card_belief_model=card_belief_model,
         endgame_tricks=5,
         time_budget=4.0,
+        trump_model=best_trump_model,
     ))
-    app.add_player('neural_ismcts', make_best_agent(with_trump_model=False))
+    app.add_player('neural_ismcts', make_best_agent())
     if play_model is not None:
-        app.add_player('policy', AgentPolicy(play_model=play_model))
+        app.add_player('policy', AgentPolicy(play_model=play_model, trump_model=best_trump_model))
     # Upgrade the default tournament endpoints ('mcts' and 'mcts_ml') to the strongest agent
-    app.add_player('mcts', make_best_agent(with_trump_model=False))
-    app.add_player('mcts_ml', make_best_agent(with_trump_model=True))
+    app.add_player('mcts', make_best_agent())
+    app.add_player('mcts_ml', make_best_agent())
     # Keep the original plain determinization MCTS available for comparison
     app.add_player('mcts_determinization', AgentDeterminizationMCTS(time_budget=4.0))
 

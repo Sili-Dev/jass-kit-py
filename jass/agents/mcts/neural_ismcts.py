@@ -6,8 +6,10 @@ Combines:
 2. AlphaZero-style PUCT selection guided by the trained neural Policy head P(s, a).
 3. AlphaGo-style hybrid leaf evaluation: (1 - lambda) * V_theta(s) + lambda * z_rollout,
    blending the trained Value head with fast bitboard heuristic rollouts.
-4. Exact Alpha-Beta endgame solver for the last 3 tricks (<= 12 cards).
-5. Optional Monte Carlo Trump Selection with Common Random Numbers.
+4. Exact Alpha-Beta endgame solver with transposition table once `obs.nr_tricks >= endgame_tricks`
+   (default `6` = last 3 tricks / <= 12 cards; service uses `5` = last 4 tricks / <= 16 cards).
+5. Optional trained neural trump selection (e.g. `models/trump_v2.npz`) or Monte Carlo Trump Selection
+   with Common Random Numbers.
 """
 import logging
 import math

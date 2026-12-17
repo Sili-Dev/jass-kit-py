@@ -69,9 +69,14 @@ def create_app():
             trump_model=best_trump_model,
         )
 
-    # add players
+    # add players (each endpoint name matches its agent implementation)
     app.add_player('random', AgentRandomSchieber())
     app.add_player('rule_based', AgentRuleBasedSchieber())
+    app.add_player('mcts', AgentDeterminizationMCTS(time_budget=4.0))
+    app.add_player('mcts_ml', AgentDeterminizationMCTS(
+        time_budget=4.0,
+        trump_model=best_trump_model,
+    ))
     app.add_player('ismcts', AgentISMCTS(
         belief_model=belief_model,
         card_belief_model=card_belief_model,
@@ -79,14 +84,9 @@ def create_app():
         time_budget=4.0,
         trump_model=best_trump_model,
     ))
-    app.add_player('neural_ismcts', make_best_agent())
     if play_model is not None:
         app.add_player('policy', AgentPolicy(play_model=play_model, trump_model=best_trump_model))
-    # Upgrade the default tournament endpoints ('mcts' and 'mcts_ml') to the strongest agent
-    app.add_player('mcts', make_best_agent())
-    app.add_player('mcts_ml', make_best_agent())
-    # Keep the original plain determinization MCTS available for comparison
-    app.add_player('mcts_determinization', AgentDeterminizationMCTS(time_budget=4.0))
+    app.add_player('neural_ismcts', make_best_agent())
 
     return app
 

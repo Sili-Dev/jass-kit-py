@@ -3,7 +3,7 @@ Pure-NumPy Policy + Value Residual MLP for Jass Schieber card play.
 
 Zero TensorFlow/PyTorch dependency at runtime, ~0.08 ms per forward pass.
 Format version 1:
-  input_W, input_b: (H, 259), (H,)
+  input_W, input_b: (H, D), (H,)   # D = NR_PLAY_FEATURES (367 in v2/v3; 259 in v1)
   res{k}_W1, res{k}_b1, res{k}_W2, res{k}_b2: (H, H), (H,) for k in 0..nr_blocks-1
   policy_W, policy_b: (36, H), (36,)
   value_W1, value_b1: (VH, H), (VH,)

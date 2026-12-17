@@ -4,12 +4,13 @@ Information Set Monte Carlo Tree Search (SO-ISMCTS) for Jass Schieber (Block D /
 Key improvements over plain determinization MCTS:
 1. Single-Observer ISMCTS (Cowling et al.): searches a single shared tree across all determinizations
    using availability counts N_avail(child), avoiding strategy fusion.
-2. Belief-weighted determinization: scores sampled hidden hands by the likelihood of the observed
-   trump declaration and push action under a trained TrumpModel (models/trump_nn.npz).
+2. Belief-weighted determinization: either via the Card-Location Belief Network (`models/belief.npz`)
+   or by scoring sampled hidden hands under a trained `TrumpModel` (e.g. `models/trump_v2.npz`).
 3. Fast 36-bit bitboard simulation (FastState): ~10-20x faster than GameSim + copy.deepcopy.
 4. Fast heuristic rollouts: realistic Jass tactics (schmieren, pulling trumps, cashing masters,
    cheap winning/discarding) with small epsilon exploration instead of noisy random playouts.
-5. Exact Alpha-Beta endgame solver when <= 3 tricks (12 cards) remain.
+5. Exact Alpha-Beta endgame solver with transposition table once `obs.nr_tricks >= endgame_tricks`
+   (default `6` = last 3 tricks / <= 12 cards; service uses `5` = last 4 tricks / <= 16 cards).
 """
 import bisect
 import logging
